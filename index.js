@@ -144,6 +144,7 @@ app.post("/api/notes", verifyToken, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
+      success: false,
       message: error.message
     });
   }
@@ -165,6 +166,36 @@ app.get("/api/notes", verifyToken, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+});
+
+// GET NOTE BY ID
+app.get("/api/notes/:id", verifyToken, async (req, res) => {
+  try {
+    const [notes] = await db.query(
+      `SELECT * FROM notes
+       WHERE id=? AND user_id=?`,
+      [req.params.id, req.user.id]
+    );
+
+    if (notes.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Note not found or access denied"
+      });
+    }
+
+    res.json({
+      success: true,
+      data: notes[0]
+    });
+
+  } catch (error) {
+    res.status(500).json({
+      success: false,
       message: error.message
     });
   }
@@ -177,19 +208,28 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
     const { title, content, description, category } = req.body;
     const noteContent = content ?? description ?? "";
 
-    await db.query(
+    const [result] = await db.query(
       `UPDATE notes
        SET title=?, content=?, category=?
        WHERE id=? AND user_id=?`,
       [title, noteContent, category || "Personal", id, req.user.id]
     );
 
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Note not found or access denied"
+      });
+    }
+
     res.json({
       success: true,
       message: "Updated"
     });
+
   } catch (error) {
     res.status(500).json({
+      success: false,
       message: error.message
     });
   }
@@ -198,18 +238,27 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
 // DELETE NOTE
 app.delete("/api/notes/:id", verifyToken, async (req, res) => {
   try {
-    await db.query(
+    const [result] = await db.query(
       `DELETE FROM notes
        WHERE id=? AND user_id=?`,
       [req.params.id, req.user.id]
     );
 
+    if (result.affectedRows === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Note not found or access denied"
+      });
+    }
+
     res.json({
       success: true,
       message: "Deleted"
     });
+
   } catch (error) {
     res.status(500).json({
+      success: false,
       message: error.message
     });
   }
