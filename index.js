@@ -1,4 +1,4 @@
-
+require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcrypt");
@@ -8,7 +8,7 @@ const db = require("./db");
 
 const app = express();
 
-const PORT = process.env.PORT || 3002;
+const PORT = Number(process.env.PORT) || 3002;
 const JWT_SECRET = process.env.JWT_SECRET;
 
 if (!JWT_SECRET) {
@@ -39,9 +39,11 @@ app.post("/api/register", async (req, res) => {
             });
         }
 
+        const normalizedEmail = String(email).trim().toLowerCase();
+
         const [existingUsers] = await db.query(
             "SELECT id FROM users WHERE email = ?",
-            [email]
+            [normalizedEmail]
         );
 
         if (existingUsers.length > 0) {
@@ -54,18 +56,16 @@ app.post("/api/register", async (req, res) => {
         const hashPassword = await bcrypt.hash(password, 10);
 
         await db.query(
-            "INSERT INTO users(name, email, password) VALUES(?,?,?)",
-            [name, email, hashPassword]
+            "INSERT INTO users (name, email, password) VALUES (?, ?, ?)",
+            [String(name).trim(), normalizedEmail, hashPassword]
         );
 
         res.status(201).json({
             success: true,
             message: "Register Successful"
         });
-
     } catch (error) {
-        console.error("Register Error:", error.message);
-
+        console.error("Register Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Registration failed"
@@ -85,9 +85,11 @@ app.post("/api/login", async (req, res) => {
             });
         }
 
+        const normalizedEmail = String(email).trim().toLowerCase();
+
         const [users] = await db.query(
-            "SELECT * FROM users WHERE email = ?",
-            [email]
+            "SELECT id, name, email, password FROM users WHERE email = ?",
+            [normalizedEmail]
         );
 
         if (users.length === 0) {
@@ -98,11 +100,7 @@ app.post("/api/login", async (req, res) => {
         }
 
         const user = users[0];
-
-        const match = await bcrypt.compare(
-            password,
-            user.password
-        );
+        const match = await bcrypt.compare(password, user.password);
 
         if (!match) {
             return res.status(401).json({
@@ -131,10 +129,8 @@ app.post("/api/login", async (req, res) => {
                 email: user.email
             }
         });
-
     } catch (error) {
-        console.error("Login Error:", error.message);
-
+        console.error("Login Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Login failed"
@@ -157,11 +153,8 @@ function verifyToken(req, res, next) {
 
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
-
         req.user = decoded;
-
         next();
-
     } catch (error) {
         return res.status(401).json({
             success: false,
@@ -176,19 +169,19 @@ app.post("/api/notes", verifyToken, async (req, res) => {
         const { title, content, description, category } = req.body;
         const noteContent = content ?? description ?? "";
 
-        if (!title) {
+        if (!title || !String(title).trim()) {
             return res.status(400).json({
                 success: false,
                 message: "Title required"
             });
         }
 
-        await db.query(
+        const [result] = await db.query(
             `INSERT INTO notes (user_id, title, content, category)
              VALUES (?, ?, ?, ?)`,
             [
                 req.user.id,
-                title,
+                String(title).trim(),
                 noteContent,
                 category || "Personal"
             ]
@@ -196,12 +189,11 @@ app.post("/api/notes", verifyToken, async (req, res) => {
 
         res.status(201).json({
             success: true,
-            message: "Note Saved"
+            message: "Note Saved",
+            id: result.insertId
         });
-
     } catch (error) {
-        console.error("Add Note Error:", error.message);
-
+        console.error("Add Note Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Could not save note"
@@ -223,10 +215,8 @@ app.get("/api/notes", verifyToken, async (req, res) => {
             success: true,
             data: notes
         });
-
     } catch (error) {
-        console.error("Get Notes Error:", error.message);
-
+        console.error("Get Notes Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Could not fetch notes"
@@ -254,10 +244,8 @@ app.get("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             data: notes[0]
         });
-
     } catch (error) {
-        console.error("Get Note Error:", error.message);
-
+        console.error("Get Note Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Could not fetch note"
@@ -270,10 +258,9 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
     try {
         const id = req.params.id;
         const { title, content, description, category } = req.body;
-
         const noteContent = content ?? description ?? "";
 
-        if (!title) {
+        if (!title || !String(title).trim()) {
             return res.status(400).json({
                 success: false,
                 message: "Title required"
@@ -285,7 +272,7 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
              SET title = ?, content = ?, category = ?
              WHERE id = ? AND user_id = ?`,
             [
-                title,
+                String(title).trim(),
                 noteContent,
                 category || "Personal",
                 id,
@@ -304,10 +291,8 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             message: "Updated"
         });
-
     } catch (error) {
-        console.error("Update Note Error:", error.message);
-
+        console.error("Update Note Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Could not update note"
@@ -335,10 +320,8 @@ app.delete("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             message: "Deleted"
         });
-
     } catch (error) {
-        console.error("Delete Note Error:", error.message);
-
+        console.error("Delete Note Error:", error.code || "", error.message);
         res.status(500).json({
             success: false,
             message: "Could not delete note"
