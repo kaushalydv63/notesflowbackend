@@ -163,6 +163,134 @@ function verifyToken(req, res, next) {
     }
 }
 
+// ==========================================
+// GET USER PROFILE
+// ==========================================
+app.get("/api/profile", verifyToken, async (req, res) => {
+    try {
+        const [users] = await db.query(
+            `SELECT id, name, email
+             FROM users
+             WHERE id = ?`,
+            [req.user.id]
+        );
+
+        if (users.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "User not found"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Profile fetched successfully",
+            user: users[0]
+        });
+
+    } catch (error) {
+        console.error("Get Profile Error:", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not fetch profile"
+        });
+    }
+});
+
+
+// ==========================================
+// UPDATE USER PROFILE
+// ==========================================
+app.put("/api/profile", verifyToken, async (req, res) => {
+    try {
+        const { name, email } = req.body;
+
+        if (!name || !email) {
+            return res.status(400).json({
+                success: false,
+                message: "Name and email are required"
+            });
+        }
+
+        const normalizedName = String(name).trim();
+        const normalizedEmail = String(email).trim().toLowerCase();
+
+        // Validate name
+        if (normalizedName.length < 2) {
+            return res.status(400).json({
+                success: false,
+                message: "Name must contain at least 2 characters"
+            });
+        }
+
+        // Basic email validation
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+        if (!emailRegex.test(normalizedEmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Please enter a valid email"
+            });
+        }
+
+        // Check whether email belongs to another user
+        const [existingUsers] = await db.query(
+            `SELECT id FROM users
+             WHERE email = ? AND id != ?`,
+            [normalizedEmail, req.user.id]
+        );
+
+        if (existingUsers.length > 0) {
+            return res.status(409).json({
+                success: false,
+                message: "Email already registered by another user"
+            });
+        }
+
+        // Update only logged-in user's profile
+        const [result] = await db.query(
+            `UPDATE users
+             SET name = ?, email = ?
+             WHERE id = ?`,
+            [
+                normalizedName,
+                normalizedEmail,
+                req.user.id
+            ]
+        );
+
+        // Fetch updated profile
+        const [updatedUsers] = await db.query(
+            `SELECT id, name, email
+             FROM users
+             WHERE id = ?`,
+            [req.user.id]
+        );
+
+        if (updatedUsers.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "User not found"
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Profile updated successfully",
+            user: updatedUsers[0]
+        });
+
+    } catch (error) {
+        console.error("Update Profile Error:", error.code || "", error.message);
+
+        return res.status(500).json({
+            success: false,
+            message: "Could not update profile"
+        });
+    }
+});
+
 // ADD NOTE
 app.post("/api/notes", verifyToken, async (req, res) => {
     try {
