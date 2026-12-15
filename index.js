@@ -1,10 +1,12 @@
 require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 
 const db = require("./db");
+const { firebaseAuth } = require("./firebase");
 
 const app = express();
 
@@ -19,7 +21,10 @@ if (!JWT_SECRET) {
 app.use(cors());
 app.use(express.json());
 
+// ==========================================
 // TEST API
+// ==========================================
+
 app.get("/", (req, res) => {
     res.json({
         success: true,
@@ -27,7 +32,10 @@ app.get("/", (req, res) => {
     });
 });
 
+// ==========================================
 // REGISTER
+// ==========================================
+
 app.post("/api/register", async (req, res) => {
     try {
         const { name, email, password } = req.body;
@@ -64,8 +72,10 @@ app.post("/api/register", async (req, res) => {
             success: true,
             message: "Register Successful"
         });
+
     } catch (error) {
         console.error("Register Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Registration failed"
@@ -73,7 +83,10 @@ app.post("/api/register", async (req, res) => {
     }
 });
 
-// LOGIN
+// ==========================================
+// EMAIL + PASSWORD LOGIN
+// ==========================================
+
 app.post("/api/login", async (req, res) => {
     try {
         const { email, password } = req.body;
@@ -88,7 +101,9 @@ app.post("/api/login", async (req, res) => {
         const normalizedEmail = String(email).trim().toLowerCase();
 
         const [users] = await db.query(
-            "SELECT id, name, email, password FROM users WHERE email = ?",
+            `SELECT id, name, email, password
+             FROM users
+             WHERE email = ?`,
             [normalizedEmail]
         );
 
@@ -100,6 +115,14 @@ app.post("/api/login", async (req, res) => {
         }
 
         const user = users[0];
+
+        if (!user.password) {
+            return res.status(401).json({
+                success: false,
+                message: "Please login using your social account"
+            });
+        }
+
         const match = await bcrypt.compare(password, user.password);
 
         if (!match) {
@@ -129,8 +152,10 @@ app.post("/api/login", async (req, res) => {
                 email: user.email
             }
         });
+
     } catch (error) {
         console.error("Login Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Login failed"
@@ -138,7 +163,176 @@ app.post("/api/login", async (req, res) => {
     }
 });
 
+// ==========================================
+// GOOGLE + FACEBOOK SOCIAL LOGIN
+// ==========================================
+
+app.post("/api/social-login", async (req, res) => {
+    try {
+        const { idToken } = req.body;
+
+        if (!idToken || typeof idToken !== "string") {
+            return res.status(400).json({
+                success: false,
+                message: "Firebase ID Token required"
+            });
+        }
+
+        // Verify Firebase ID Token on backend
+        const decodedToken = await firebaseAuth.verifyIdToken(idToken);
+
+        const firebaseUid = decodedToken.uid;
+
+        const email = decodedToken.email
+            ? decodedToken.email.trim().toLowerCase()
+            : null;
+
+        const provider = decodedToken.firebase?.sign_in_provider;
+
+        // Allow only Google and Facebook
+        if (!["google.com", "facebook.com"].includes(provider)) {
+            return res.status(403).json({
+                success: false,
+                message: "Only Google and Facebook login allowed"
+            });
+        }
+
+        if (!email) {
+            return res.status(400).json({
+                success: false,
+                message: "Email is required for social login"
+            });
+        }
+
+        // Find user using Firebase UID
+        let [users] = await db.query(
+            `SELECT id, name, email, firebase_uid
+             FROM users
+             WHERE firebase_uid = ?`,
+            [firebaseUid]
+        );
+
+        let user;
+
+        if (users.length > 0) {
+
+            // Existing Firebase user
+            user = users[0];
+
+        } else {
+
+            // Find account using verified email
+            const [existingUsers] = await db.query(
+                `SELECT id, name, email, firebase_uid
+                 FROM users
+                 WHERE email = ?`,
+                [email]
+            );
+
+            if (existingUsers.length > 0) {
+
+                const existingUser = existingUsers[0];
+
+                // Do not link an unverified email
+                if (!decodedToken.email_verified) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "Please verify your email before linking this account"
+                    });
+                }
+
+                // Do not overwrite another Firebase UID
+                if (
+                    existingUser.firebase_uid &&
+                    existingUser.firebase_uid !== firebaseUid
+                ) {
+                    return res.status(409).json({
+                        success: false,
+                        message: "This email is linked to another social account"
+                    });
+                }
+
+                // Link existing account with Firebase UID
+                await db.query(
+                    `UPDATE users
+                     SET firebase_uid = ?
+                     WHERE id = ?`,
+                    [firebaseUid, existingUser.id]
+                );
+
+                user = {
+                    ...existingUser,
+                    firebase_uid: firebaseUid
+                };
+
+            } else {
+
+                // Create new social account
+                const name = (
+                    decodedToken.name || email.split("@")[0]
+                ).substring(0, 100);
+
+                const [result] = await db.query(
+                    `INSERT INTO users
+                     (name, email, password, firebase_uid)
+                     VALUES (?, ?, NULL, ?)`,
+                    [
+                        name,
+                        email,
+                        firebaseUid
+                    ]
+                );
+
+                user = {
+                    id: result.insertId,
+                    name,
+                    email,
+                    firebase_uid: firebaseUid
+                };
+            }
+        }
+
+        // Generate NotesFlow backend JWT
+        const token = jwt.sign(
+            {
+                id: user.id,
+                email: user.email
+            },
+            JWT_SECRET,
+            {
+                expiresIn: "30d"
+            }
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Social login successful",
+            token,
+            user: {
+                id: user.id,
+                name: user.name,
+                email: user.email
+            }
+        });
+
+    } catch (error) {
+        console.error(
+            "Social Login Error:",
+            error.code || "",
+            error.message
+        );
+
+        return res.status(401).json({
+            success: false,
+            message: "Social authentication failed"
+        });
+    }
+});
+
+// ==========================================
 // JWT MIDDLEWARE
+// ==========================================
+
 function verifyToken(req, res, next) {
     const header = req.headers.authorization;
 
@@ -153,8 +347,11 @@ function verifyToken(req, res, next) {
 
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
+
         req.user = decoded;
+
         next();
+
     } catch (error) {
         return res.status(401).json({
             success: false,
@@ -166,6 +363,7 @@ function verifyToken(req, res, next) {
 // ==========================================
 // GET USER PROFILE
 // ==========================================
+
 app.get("/api/profile", verifyToken, async (req, res) => {
     try {
         const [users] = await db.query(
@@ -198,10 +396,10 @@ app.get("/api/profile", verifyToken, async (req, res) => {
     }
 });
 
-
 // ==========================================
 // UPDATE USER PROFILE
 // ==========================================
+
 app.put("/api/profile", verifyToken, async (req, res) => {
     try {
         const { name, email } = req.body;
@@ -216,7 +414,6 @@ app.put("/api/profile", verifyToken, async (req, res) => {
         const normalizedName = String(name).trim();
         const normalizedEmail = String(email).trim().toLowerCase();
 
-        // Validate name
         if (normalizedName.length < 2) {
             return res.status(400).json({
                 success: false,
@@ -224,7 +421,6 @@ app.put("/api/profile", verifyToken, async (req, res) => {
             });
         }
 
-        // Basic email validation
         const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
         if (!emailRegex.test(normalizedEmail)) {
@@ -234,7 +430,6 @@ app.put("/api/profile", verifyToken, async (req, res) => {
             });
         }
 
-        // Check whether email belongs to another user
         const [existingUsers] = await db.query(
             `SELECT id FROM users
              WHERE email = ? AND id != ?`,
@@ -248,8 +443,7 @@ app.put("/api/profile", verifyToken, async (req, res) => {
             });
         }
 
-        // Update only logged-in user's profile
-        const [result] = await db.query(
+        await db.query(
             `UPDATE users
              SET name = ?, email = ?
              WHERE id = ?`,
@@ -260,7 +454,6 @@ app.put("/api/profile", verifyToken, async (req, res) => {
             ]
         );
 
-        // Fetch updated profile
         const [updatedUsers] = await db.query(
             `SELECT id, name, email
              FROM users
@@ -282,7 +475,11 @@ app.put("/api/profile", verifyToken, async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Update Profile Error:", error.code || "", error.message);
+        console.error(
+            "Update Profile Error:",
+            error.code || "",
+            error.message
+        );
 
         return res.status(500).json({
             success: false,
@@ -291,10 +488,14 @@ app.put("/api/profile", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // ADD NOTE
+// ==========================================
+
 app.post("/api/notes", verifyToken, async (req, res) => {
     try {
         const { title, content, description, category } = req.body;
+
         const noteContent = content ?? description ?? "";
 
         if (!title || !String(title).trim()) {
@@ -305,7 +506,8 @@ app.post("/api/notes", verifyToken, async (req, res) => {
         }
 
         const [result] = await db.query(
-            `INSERT INTO notes (user_id, title, content, category)
+            `INSERT INTO notes
+             (user_id, title, content, category)
              VALUES (?, ?, ?, ?)`,
             [
                 req.user.id,
@@ -320,8 +522,10 @@ app.post("/api/notes", verifyToken, async (req, res) => {
             message: "Note Saved",
             id: result.insertId
         });
+
     } catch (error) {
         console.error("Add Note Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Could not save note"
@@ -329,7 +533,10 @@ app.post("/api/notes", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // GET ALL NOTES
+// ==========================================
+
 app.get("/api/notes", verifyToken, async (req, res) => {
     try {
         const [notes] = await db.query(
@@ -343,8 +550,10 @@ app.get("/api/notes", verifyToken, async (req, res) => {
             success: true,
             data: notes
         });
+
     } catch (error) {
         console.error("Get Notes Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Could not fetch notes"
@@ -352,13 +561,19 @@ app.get("/api/notes", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // GET NOTE BY ID
+// ==========================================
+
 app.get("/api/notes/:id", verifyToken, async (req, res) => {
     try {
         const [notes] = await db.query(
             `SELECT * FROM notes
              WHERE id = ? AND user_id = ?`,
-            [req.params.id, req.user.id]
+            [
+                req.params.id,
+                req.user.id
+            ]
         );
 
         if (notes.length === 0) {
@@ -372,8 +587,10 @@ app.get("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             data: notes[0]
         });
+
     } catch (error) {
         console.error("Get Note Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Could not fetch note"
@@ -381,11 +598,16 @@ app.get("/api/notes/:id", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // UPDATE NOTE
+// ==========================================
+
 app.put("/api/notes/:id", verifyToken, async (req, res) => {
     try {
         const id = req.params.id;
+
         const { title, content, description, category } = req.body;
+
         const noteContent = content ?? description ?? "";
 
         if (!title || !String(title).trim()) {
@@ -419,8 +641,10 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             message: "Updated"
         });
+
     } catch (error) {
         console.error("Update Note Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Could not update note"
@@ -428,13 +652,19 @@ app.put("/api/notes/:id", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // DELETE NOTE
+// ==========================================
+
 app.delete("/api/notes/:id", verifyToken, async (req, res) => {
     try {
         const [result] = await db.query(
             `DELETE FROM notes
              WHERE id = ? AND user_id = ?`,
-            [req.params.id, req.user.id]
+            [
+                req.params.id,
+                req.user.id
+            ]
         );
 
         if (result.affectedRows === 0) {
@@ -448,8 +678,10 @@ app.delete("/api/notes/:id", verifyToken, async (req, res) => {
             success: true,
             message: "Deleted"
         });
+
     } catch (error) {
         console.error("Delete Note Error:", error.code || "", error.message);
+
         res.status(500).json({
             success: false,
             message: "Could not delete note"
@@ -457,7 +689,10 @@ app.delete("/api/notes/:id", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
 // START SERVER
+// ==========================================
+
 app.listen(PORT, "0.0.0.0", () => {
     console.log(`NotesFlow API Running on port ${PORT}`);
 });
