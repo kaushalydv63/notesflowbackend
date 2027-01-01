@@ -4,11 +4,15 @@ const express = require("express");
 const cors = require("cors");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
-
+const { rateLimit } = require("express-rate-limit");
+const { body, validationResult } = require("express-validator");
 const db = require("./db");
 const { firebaseAuth } = require("./firebase");
 
 const app = express();
+
+// Render proxy support
+app.set("trust proxy", 1);
 
 const PORT = Number(process.env.PORT) || 3002;
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -18,8 +22,78 @@ if (!JWT_SECRET) {
     process.exit(1);
 }
 
-app.use(cors());
-app.use(express.json());
+// CORS Security Configuration
+app.use(cors({
+    origin: false,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allowedHeaders: ["Content-Type", "Authorization"]
+}));
+
+// JSON body size limit
+app.use(express.json({
+    limit: "10kb"
+}));
+
+app.use(express.static("public"));
+
+// General API Rate Limiter
+const generalLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: "Too many requests. Please try again later."
+    }
+});
+
+
+// Authentication Rate Limiter
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+
+    // Maximum 20 authentication requests per IP
+    limit: 20,
+
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+
+    skipSuccessfulRequests: false,
+    skipFailedRequests: false,
+
+    handler: (req, res) => {
+        console.log("AUTH RATE LIMIT REACHED");
+        console.log("Client IP:", req.ip);
+
+        return res.status(429).json({
+            success: false,
+            message: "Too many authentication attempts. Please try again after 15 minutes."
+        });
+    }
+});
+
+
+// Apply general limiter to all APIs
+app.use(generalLimiter);
+
+// Input Validation Error Handler
+const handleValidationErrors = (req, res, next) => {
+    const errors = validationResult(req);
+
+    if (!errors.isEmpty()) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid input data",
+            errors: errors.array().map(error => ({
+                field: error.path,
+                message: error.msg
+            }))
+        });
+    }
+
+    next();
+};
 
 // ==========================================
 // TEST API
@@ -36,298 +110,272 @@ app.get("/", (req, res) => {
 // REGISTER
 // ==========================================
 
-app.post("/api/register", async (req, res) => {
-    try {
-        const { name, email, password } = req.body;
-
-        if (!name || !email || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "All fields required"
-            });
-        }
-
-        const normalizedEmail = String(email).trim().toLowerCase();
-
-        const [existingUsers] = await db.query(
-            "SELECT id FROM users WHERE email = ?",
-            [normalizedEmail]
-        );
-
-        if (existingUsers.length > 0) {
-            return res.status(409).json({
-                success: false,
-                message: "Email already registered"
-            });
-        }
-
-        const hashPassword = await bcrypt.hash(password, 10);
-
-        await db.query(
-            "INSERT INTO users (name, email, password) VALUES (?, ?, ?)",
-            [String(name).trim(), normalizedEmail, hashPassword]
-        );
-
-        res.status(201).json({
-            success: true,
-            message: "Register Successful"
-        });
-
-    } catch (error) {
-        console.error("Register Error:", error.code || "", error.message);
-
-        res.status(500).json({
-            success: false,
-            message: "Registration failed"
-        });
-    }
-});
 
 // ==========================================
-// EMAIL + PASSWORD LOGIN
+// REGISTER WITH INPUT VALIDATION
 // ==========================================
 
-app.post("/api/login", async (req, res) => {
-    try {
-        const { email, password } = req.body;
+app.post(
+    "/api/register",
+    authLimiter,
 
-        if (!email || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "Email and password required"
-            });
-        }
+    [
+        body("name")
+            .trim()
+            .notEmpty()
+            .withMessage("Name is required")
+            .isLength({ min: 2, max: 100 })
+            .withMessage("Name must be 2 to 100 characters"),
 
-        const normalizedEmail = String(email).trim().toLowerCase();
+        body("email")
+            .trim()
+            .notEmpty()
+            .withMessage("Email is required")
+            .isEmail()
+            .withMessage("Please enter a valid email")
+            .normalizeEmail()
+            .isLength({ max: 255 })
+            .withMessage("Email is too long"),
 
-        const [users] = await db.query(
-            `SELECT id, name, email, password
-             FROM users
-             WHERE email = ?`,
-            [normalizedEmail]
-        );
+        body("password")
+            .isString()
+            .withMessage("Password must be text")
+            .isLength({ min: 8, max: 72 })
+            .withMessage("Password must be 8 to 72 characters")
+    ],
 
-        if (users.length === 0) {
-            return res.status(401).json({
-                success: false,
-                message: "User not found"
-            });
-        }
+    handleValidationErrors,
 
-        const user = users[0];
+    async (req, res) => {
+        try {
+            const { name, email, password } = req.body;
 
-        if (!user.password) {
-            return res.status(401).json({
-                success: false,
-                message: "Please login using your social account"
-            });
-        }
+            const normalizedEmail = email.trim().toLowerCase();
 
-        const match = await bcrypt.compare(password, user.password);
-
-        if (!match) {
-            return res.status(401).json({
-                success: false,
-                message: "Wrong password"
-            });
-        }
-
-        const token = jwt.sign(
-            {
-                id: user.id,
-                email: user.email
-            },
-            JWT_SECRET,
-            {
-                expiresIn: "30d"
-            }
-        );
-
-        res.json({
-            success: true,
-            token,
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email
-            }
-        });
-
-    } catch (error) {
-        console.error("Login Error:", error.code || "", error.message);
-
-        res.status(500).json({
-            success: false,
-            message: "Login failed"
-        });
-    }
-});
-
-// ==========================================
-// GOOGLE + FACEBOOK SOCIAL LOGIN
-// ==========================================
-
-app.post("/api/social-login", async (req, res) => {
-    try {
-        const { idToken } = req.body;
-
-        if (!idToken || typeof idToken !== "string") {
-            return res.status(400).json({
-                success: false,
-                message: "Firebase ID Token required"
-            });
-        }
-
-        // Verify Firebase ID Token on backend
-        const decodedToken = await firebaseAuth.verifyIdToken(idToken);
-
-        const firebaseUid = decodedToken.uid;
-
-        const email = decodedToken.email
-            ? decodedToken.email.trim().toLowerCase()
-            : null;
-
-        const provider = decodedToken.firebase?.sign_in_provider;
-
-        // Allow only Google and Facebook
-        if (!["google.com", "facebook.com"].includes(provider)) {
-            return res.status(403).json({
-                success: false,
-                message: "Only Google and Facebook login allowed"
-            });
-        }
-
-        if (!email) {
-            return res.status(400).json({
-                success: false,
-                message: "Email is required for social login"
-            });
-        }
-
-        // Find user using Firebase UID
-        let [users] = await db.query(
-            `SELECT id, name, email, firebase_uid
-             FROM users
-             WHERE firebase_uid = ?`,
-            [firebaseUid]
-        );
-
-        let user;
-
-        if (users.length > 0) {
-
-            // Existing Firebase user
-            user = users[0];
-
-        } else {
-
-            // Find account using verified email
             const [existingUsers] = await db.query(
-                `SELECT id, name, email, firebase_uid
-                 FROM users
-                 WHERE email = ?`,
-                [email]
+                "SELECT id FROM users WHERE email = ?",
+                [normalizedEmail]
             );
 
             if (existingUsers.length > 0) {
+                return res.status(409).json({
+                    success: false,
+                    message: "Email already registered"
+                });
+            }
 
-                const existingUser = existingUsers[0];
+            const hashPassword = await bcrypt.hash(password, 10);
 
-                // Do not link an unverified email
-                if (!decodedToken.email_verified) {
-                    return res.status(409).json({
-                        success: false,
-                        message: "Please verify your email before linking this account"
-                    });
-                }
+            await db.query(
+                "INSERT INTO users (name, email, password) VALUES (?, ?, ?)",
+                [
+                    name.trim(),
+                    normalizedEmail,
+                    hashPassword
+                ]
+            );
 
-                // Do not overwrite another Firebase UID
-                if (
-                    existingUser.firebase_uid &&
-                    existingUser.firebase_uid !== firebaseUid
-                ) {
-                    return res.status(409).json({
-                        success: false,
-                        message: "This email is linked to another social account"
-                    });
-                }
+            return res.status(201).json({
+                success: true,
+                message: "Register Successful"
+            });
 
-                // Link existing account with Firebase UID
-                await db.query(
-                    `UPDATE users
-                     SET firebase_uid = ?
-                     WHERE id = ?`,
-                    [firebaseUid, existingUser.id]
-                );
+        } catch (error) {
+            console.error(
+                "Register Error:",
+                error.code || "",
+                error.message
+            );
 
-                user = {
-                    ...existingUser,
-                    firebase_uid: firebaseUid
-                };
+            return res.status(500).json({
+                success: false,
+                message: "Registration failed"
+            });
+        }
+    }
+);
+
+
+
+
+// ==========================================
+// EMAIL + PASSWORD LOGIN WITH VALIDATION
+// ==========================================
+
+
+app.post(
+    "/api/social-login",
+    authLimiter,
+
+    [
+        body("idToken")
+            .notEmpty()
+            .withMessage("Firebase ID Token required")
+            .bail()
+            .isString()
+            .withMessage("Firebase ID Token must be text")
+            .bail()
+            .isJWT()
+            .withMessage("Invalid Firebase ID Token format")
+    ],
+
+    handleValidationErrors,
+
+    async (req, res) => {
+        try {
+            const { idToken } = req.body;
+
+            // Verify Firebase ID Token
+            const decodedToken =
+                await firebaseAuth.verifyIdToken(idToken);
+
+            const firebaseUid = decodedToken.uid;
+
+            const email = decodedToken.email
+                ? decodedToken.email.trim().toLowerCase()
+                : null;
+
+            const provider =
+                decodedToken.firebase?.sign_in_provider;
+
+            // Allow only Google and Facebook
+            if (
+                !["google.com", "facebook.com"].includes(provider)
+            ) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Only Google and Facebook login allowed"
+                });
+            }
+
+            // Find user using Firebase UID
+            let [users] = await db.query(
+                `SELECT id, name, email, firebase_uid
+                 FROM users
+                 WHERE firebase_uid = ?`,
+                [firebaseUid]
+            );
+
+            let user;
+
+            if (users.length > 0) {
+                user = users[0];
 
             } else {
 
-                // Create new social account
-                const name = (
-                    decodedToken.name || email.split("@")[0]
-                ).substring(0, 100);
+                // Find existing account only if email exists
+                let existingUsers = [];
 
-                const [result] = await db.query(
-                    `INSERT INTO users
-                     (name, email, password, firebase_uid)
-                     VALUES (?, ?, NULL, ?)`,
-                    [
+                if (email) {
+                    const [rows] = await db.query(
+                        `SELECT id, name, email, firebase_uid
+                         FROM users
+                         WHERE email = ?`,
+                        [email]
+                    );
+
+                    existingUsers = rows;
+                }
+
+                if (existingUsers.length > 0) {
+
+                    const existingUser = existingUsers[0];
+
+                    if (!decodedToken.email_verified) {
+                        return res.status(409).json({
+                            success: false,
+                            message:
+                                "Please verify your email before linking this account"
+                        });
+                    }
+
+                    if (
+                        existingUser.firebase_uid &&
+                        existingUser.firebase_uid !== firebaseUid
+                    ) {
+                        return res.status(409).json({
+                            success: false,
+                            message:
+                                "This email is linked to another social account"
+                        });
+                    }
+
+                    await db.query(
+                        `UPDATE users
+                         SET firebase_uid = ?
+                         WHERE id = ?`,
+                        [firebaseUid, existingUser.id]
+                    );
+
+                    user = {
+                        ...existingUser,
+                        firebase_uid: firebaseUid
+                    };
+
+                } else {
+
+                    // Create new social account
+                    const name = (
+                        decodedToken.name ||
+                        (email ? email.split("@")[0] : null) ||
+                        `User_${firebaseUid.substring(0, 8)}`
+                    ).trim().substring(0, 100);
+
+                    const [result] = await db.query(
+                        `INSERT INTO users
+                         (name, email, password, firebase_uid)
+                         VALUES (?, ?, NULL, ?)`,
+                        [name, email, firebaseUid]
+                    );
+
+                    user = {
+                        id: result.insertId,
                         name,
                         email,
-                        firebaseUid
-                    ]
-                );
-
-                user = {
-                    id: result.insertId,
-                    name,
-                    email,
-                    firebase_uid: firebaseUid
-                };
+                        firebase_uid: firebaseUid
+                    };
+                }
             }
+
+            // Generate NotesFlow JWT
+            const token = jwt.sign(
+                {
+                    id: user.id,
+                    email: user.email
+                },
+                JWT_SECRET,
+                {
+                    expiresIn: "30d"
+                }
+            );
+
+            return res.status(200).json({
+                success: true,
+                message: "Social login successful",
+                token,
+                user: {
+                    id: user.id,
+                    name: user.name,
+                    email: user.email
+                }
+            });
+
+        } catch (error) {
+            console.error(
+                "Social Login Error:",
+                error.code || "",
+                error.message
+            );
+
+            return res.status(401).json({
+                success: false,
+                message: "Social authentication failed"
+            });
         }
-
-        // Generate NotesFlow backend JWT
-        const token = jwt.sign(
-            {
-                id: user.id,
-                email: user.email
-            },
-            JWT_SECRET,
-            {
-                expiresIn: "30d"
-            }
-        );
-
-        return res.status(200).json({
-            success: true,
-            message: "Social login successful",
-            token,
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email
-            }
-        });
-
-    } catch (error) {
-        console.error(
-            "Social Login Error:",
-            error.code || "",
-            error.message
-        );
-
-        return res.status(401).json({
-            success: false,
-            message: "Social authentication failed"
-        });
     }
-});
+);
+
+
 
 // ==========================================
 // JWT MIDDLEWARE
